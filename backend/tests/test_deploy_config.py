@@ -15,6 +15,14 @@ def test_email_validator_available_for_pydantic_emailstr():
     assert parsed.email == "ops@example.com"
 
 
+def test_pg8000_available_for_postgres_url_normalization():
+    import pg8000  # noqa: F401
+    from app.database.connection import get_normalized_database_url
+
+    normalized = get_normalized_database_url("postgresql://user:pass@db.example.com/neondb?sslmode=require")
+    assert normalized.startswith("postgresql+pg8000://")
+
+
 def test_production_rejects_dev_fallback_and_short_secret_key():
     with pytest.raises(ValidationError):
         Settings(APP_ENV="production", SECRET_KEY=_DEV_SECRET_KEY_FALLBACK)
