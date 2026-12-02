@@ -41,7 +41,7 @@ def create_access_token(subject: Union[str, Any], expires_delta: Optional[timede
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
-def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timedelta] = None) -> str:
+def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timedelta] = None, token_version: int = 0) -> str:
     now = datetime.now(timezone.utc)
     if expires_delta:
         expire = now + expires_delta
@@ -52,7 +52,8 @@ def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timed
         "exp": expire,
         "iat": now,
         "sub": str(subject),
-        "type": "refresh"
+        "type": "refresh",
+        "tv": token_version,
     }
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 

@@ -1,15 +1,32 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import api from '../services/api';
+import { getPortalLoginByRole, getUserRole } from '../utils/portal';
 
 const AuthContext = createContext();
 
+const getStoredItem = (key) => localStorage.getItem(key) ?? sessionStorage.getItem(key);
+
+const clearAllAuthStorage = () => {
+  const keys = [
+    'stocksense_access_token',
+    'stocksense_refresh_token',
+    'stocksense_user',
+    'stocksense_current_store',
+    'stocksense_current_store_id',
+  ];
+  keys.forEach((k) => {
+    localStorage.removeItem(k);
+    sessionStorage.removeItem(k);
+  });
+};
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(() => {
-    const saved = localStorage.getItem('stocksense_user');
+    const saved = getStoredItem('stocksense_user');
     return saved ? JSON.parse(saved) : null;
   });
   const [currentStore, setCurrentStore] = useState(() => {
-    const saved = localStorage.getItem('stocksense_current_store');
+    const saved = getStoredItem('stocksense_current_store');
     return saved ? JSON.parse(saved) : null;
   });
   const [stores, setStores] = useState([]);
@@ -17,26 +34,39 @@ export const AuthProvider = ({ children }) => {
 
   useEffect(() => {
     const initAuth = async () => {
-      const token = localStorage.getItem('stocksense_access_token');
+      const token = getStoredItem('stocksense_access_token');
       if (token) {
+        const storage = localStorage.getItem('stocksense_access_token') ? localStorage : sessionStorage;
         try {
           const res = await api.get('/auth/me');
           setUser(res.data);
-          localStorage.setItem('stocksense_user', JSON.stringify(res.data));
+          storage.setItem('stocksense_user', JSON.stringify(res.data));
 
-          const storeRes = await api.get('/auth/stores');
-          setStores(storeRes.data);
+          if (res.data?.role === 'platform_admin') {
+            setStores([]);
+            setCurrentStore(null);
+          } else {
+            const storeList = Array.isArray(res.data?.stores)
+              ? res.data.stores
+              : (await api.get('/auth/stores')).data;
+            setStores(storeList);
 
-          if (storeRes.data.length > 0) {
-            const savedStoreId = localStorage.getItem('stocksense_current_store_id');
-            const found = storeRes.data.find((s) => s.id === parseInt(savedStoreId));
-            const selected = found || storeRes.data[0];
-            setCurrentStore(selected);
-            localStorage.setItem('stocksense_current_store', JSON.stringify(selected));
-            localStorage.setItem('stocksense_current_store_id', selected.id.toString());
+            if (storeList.length > 0) {
+              const savedStoreId = getStoredItem('stocksense_current_store_id');
+              const found = storeList.find((s) => s.id === parseInt(savedStoreId, 10));
+              const selected = found || storeList[0];
+              setCurrentStore(selected);
+              storage.setItem('stocksense_current_store', JSON.stringify(selected));
+              storage.setItem('stocksense_current_store_id', selected.id.toString());
+            }
           }
         } catch (err) {
-          console.error('Failed to load active user profile:', err);
+          console.error('Failed to validate active session:', err);
+          if (err?.response?.status === 401 || err?.response?.status === 400) {
+            clearAllAuthStorage();
+            setUser(null);
+            setCurrentStore(null);
+          }
         }
       }
       setLoading(false);
@@ -45,13 +75,12 @@ export const AuthProvider = ({ children }) => {
     initAuth();
   }, []);
 
-  const login = async (username_or_email, password) => {
-    const res = await api.post('/auth/login', { username_or_email, password });
-    const { access_token, refresh_token, user: userData } = res.data;
-
-    localStorage.setItem('stocksense_access_token', access_token);
-    localStorage.setItem('stocksense_refresh_token', refresh_token);
-    localStorage.setItem('stocksense_user', JSON.stringify(userData));
+  const persistSession = (access_token, refresh_token, userData, rememberMe = true) => {
+    clearAllAuthStorage();
+    const storage = rememberMe ? localStorage : sessionStorage;
+    storage.setItem('stocksense_access_token', access_token);
+    storage.setItem('stocksense_refresh_token', refresh_token);
+    storage.setItem('stocksense_user', JSON.stringify(userData));
     setUser(userData);
 
     const storeList = userData.stores || [];
@@ -59,57 +88,47 @@ export const AuthProvider = ({ children }) => {
     if (storeList.length > 0) {
       const defaultStore = storeList[0];
       setCurrentStore(defaultStore);
-      localStorage.setItem('stocksense_current_store', JSON.stringify(defaultStore));
-      localStorage.setItem('stocksense_current_store_id', defaultStore.id.toString());
+      storage.setItem('stocksense_current_store', JSON.stringify(defaultStore));
+      storage.setItem('stocksense_current_store_id', defaultStore.id.toString());
     }
+  };
 
+  const loginPortal = async (username_or_email, password, endpoint, rememberMe = true) => {
+    const res = await api.post(endpoint, { username_or_email, password });
+    const { access_token, refresh_token, user: userData } = res.data;
+    persistSession(access_token, refresh_token, userData, rememberMe);
     return userData;
   };
 
   const register = async (formData) => {
     const res = await api.post('/auth/register', formData);
     const { access_token, refresh_token, user: userData } = res.data;
-
-    localStorage.setItem('stocksense_access_token', access_token);
-    localStorage.setItem('stocksense_refresh_token', refresh_token);
-    localStorage.setItem('stocksense_user', JSON.stringify(userData));
-    setUser(userData);
-
-    const storeList = userData.stores || [];
-    setStores(storeList);
-    if (storeList.length > 0) {
-      const defaultStore = storeList[0];
-      setCurrentStore(defaultStore);
-      localStorage.setItem('stocksense_current_store', JSON.stringify(defaultStore));
-      localStorage.setItem('stocksense_current_store_id', defaultStore.id.toString());
-    }
-
+    persistSession(access_token, refresh_token, userData, true);
     return userData;
   };
 
   const logout = () => {
-    localStorage.removeItem('stocksense_access_token');
-    localStorage.removeItem('stocksense_refresh_token');
-    localStorage.removeItem('stocksense_user');
-    localStorage.removeItem('stocksense_current_store');
-    localStorage.removeItem('stocksense_current_store_id');
+    const activeRole = getUserRole(user);
+    const redirectTarget = getPortalLoginByRole(activeRole);
+    clearAllAuthStorage();
     setUser(null);
     setCurrentStore(null);
     setStores([]);
-    window.location.href = '/login';
+    window.location.href = redirectTarget;
   };
 
   const switchStore = (storeObj) => {
+    const storage = localStorage.getItem('stocksense_access_token') ? localStorage : sessionStorage;
     setCurrentStore(storeObj);
-    localStorage.setItem('stocksense_current_store', JSON.stringify(storeObj));
-    localStorage.setItem('stocksense_current_store_id', storeObj.id.toString());
+    storage.setItem('stocksense_current_store', JSON.stringify(storeObj));
+    storage.setItem('stocksense_current_store_id', storeObj.id.toString());
     window.location.reload();
   };
 
   const hasRole = (allowedRoles) => {
     if (!user) return false;
-    if (user.is_superuser) return true;
-    return allowedRoles.includes(user.role);
+    const role = getUserRole(user);
+    return allowedRoles.includes(role);
   };
 
   return (
@@ -120,7 +139,7 @@ export const AuthProvider = ({ children }) => {
         currentStore,
         loading,
         isAuthenticated: !!user,
-        login,
+        loginPortal,
         register,
         logout,
         switchStore,

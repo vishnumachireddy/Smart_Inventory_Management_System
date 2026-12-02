@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.models.catalog import Category, Product, ProductStatus
 from app.models.inventory import Inventory, StockBatch, StockMovement, MovementType, BatchStatus
+from app.models.supplier import SupplierProduct
 from app.models.auth import Store
 from app.schemas.catalog import CategoryCreate, CategoryUpdate, ProductCreate, ProductUpdate
 from datetime import date, datetime, timedelta, timezone
@@ -57,20 +58,24 @@ class CatalogService:
         return category
 
     @staticmethod
-    def delete_category(db: Session, store: Store, category_id: int) -> bool:
+    def delete_category(db: Session, store: Store, category_id: int) -> dict:
         category = db.query(Category).filter(Category.store_id == store.id, Category.id == category_id).first()
         if not category:
             raise HTTPException(status_code=404, detail="Category not found.")
-        # Check if products exist in category
-        product_count = db.query(Product).filter(Product.category_id == category_id).count()
-        if product_count > 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot delete category with {product_count} linked products. Please reassign or delete products first."
-            )
-        db.delete(category)
+        category.is_active = False
         db.commit()
-        return True
+        db.refresh(category)
+        return {"message": f"Category '{category.name}' deactivated (soft deleted).", "id": category.id, "is_active": False}
+
+    @staticmethod
+    def restore_category(db: Session, store: Store, category_id: int) -> dict:
+        category = db.query(Category).filter(Category.store_id == store.id, Category.id == category_id).first()
+        if not category:
+            raise HTTPException(status_code=404, detail="Category not found.")
+        category.is_active = True
+        db.commit()
+        db.refresh(category)
+        return {"message": f"Category '{category.name}' reactivated.", "id": category.id, "is_active": True}
 
     @staticmethod
     def get_products(
@@ -83,7 +88,8 @@ class CatalogService:
         skip: int = 0,
         limit: int = 50
     ) -> List[dict]:
-        query = db.query(Product).filter(Product.store_id == store.id)
+        from sqlalchemy.orm import joinedload
+        query = db.query(Product).options(joinedload(Product.category)).filter(Product.store_id == store.id)
 
         if category_id:
             query = query.filter(Product.category_id == category_id)
@@ -99,10 +105,35 @@ class CatalogService:
             )
 
         products = query.order_by(Product.id.desc()).offset(skip).limit(limit).all()
+        if not products:
+            return []
+
+        # Batch-fetch inventory for all matched products in a single indexed query
+        product_ids = [p.id for p in products]
+        inv_records = db.query(Inventory).filter(
+            Inventory.store_id == store.id,
+            Inventory.product_id.in_(product_ids)
+        ).all()
+        inv_map = {i.product_id: i for i in inv_records}
+
+        # Batch-fetch supplier relationships for all matched products
+        from sqlalchemy.orm import joinedload
+        sp_records = (
+            db.query(SupplierProduct)
+            .options(joinedload(SupplierProduct.supplier))
+            .filter(
+                SupplierProduct.store_id == store.id,
+                SupplierProduct.product_id.in_(product_ids)
+            )
+            .all()
+        )
+        sp_map = {}
+        for sp in sp_records:
+            sp_map.setdefault(sp.product_id, []).append(sp)
 
         results = []
         for p in products:
-            inv = db.query(Inventory).filter(Inventory.store_id == store.id, Inventory.product_id == p.id).first()
+            inv = inv_map.get(p.id)
             q_hand = inv.quantity_on_hand if inv else 0
             q_res = inv.quantity_reserved if inv else 0
             q_dam = inv.quantity_damaged if inv else 0
@@ -115,6 +146,12 @@ class CatalogService:
                 continue
             if stock_filter == "in_stock" and q_avail <= p.min_stock_level:
                 continue
+
+            product_sps = sp_map.get(p.id, [])
+            preferred_sp = next((sp for sp in product_sps if sp.is_preferred), None) or (product_sps[0] if product_sps else None)
+            preferred_name = preferred_sp.supplier.name if (preferred_sp and preferred_sp.supplier) else None
+            suppliers_count = len(product_sps)
+            additional_count = max(0, suppliers_count - 1) if preferred_name else suppliers_count
 
             results.append({
                 "id": p.id,
@@ -139,6 +176,9 @@ class CatalogService:
                 "quantity_damaged": q_dam,
                 "quantity_available": q_avail,
                 "inventory_value": float(q_hand * p.purchase_price),
+                "preferred_supplier_name": preferred_name,
+                "suppliers_count": suppliers_count,
+                "additional_suppliers_count": additional_count,
                 "created_at": p.created_at
             })
         return results
@@ -229,7 +269,7 @@ class CatalogService:
             db.add(movement)
 
         db.commit()
-        db.refresh(product)
+        product.category = cat
         return product
 
     @staticmethod
@@ -245,3 +285,23 @@ class CatalogService:
         db.commit()
         db.refresh(product)
         return product
+
+    @staticmethod
+    def delete_product(db: Session, store: Store, product_id: int) -> dict:
+        product = db.query(Product).filter(Product.store_id == store.id, Product.id == product_id).first()
+        if not product:
+            raise HTTPException(status_code=404, detail="Product not found.")
+        product.status = ProductStatus.INACTIVE
+        db.commit()
+        db.refresh(product)
+        return {"message": f"Product '{product.name}' deactivated (soft deleted).", "id": product.id, "status": "inactive"}
+
+    @staticmethod
+    def restore_product(db: Session, store: Store, product_id: int) -> dict:
+        product = db.query(Product).filter(Product.store_id == store.id, Product.id == product_id).first()
+        if not product:
+            raise HTTPException(status_code=404, detail="Product not found.")
+        product.status = ProductStatus.ACTIVE
+        db.commit()
+        db.refresh(product)
+        return {"message": f"Product '{product.name}' reactivated.", "id": product.id, "status": "active"}

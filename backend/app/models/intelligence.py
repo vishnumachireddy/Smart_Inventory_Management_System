@@ -1,5 +1,5 @@
 import enum
-from typing import Optional
+from typing import Optional, List
 from datetime import date, datetime
 from sqlalchemy import String, Boolean, Numeric, ForeignKey, Enum as SQLEnum, Text, Integer, Date, DateTime, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -64,3 +64,47 @@ class ModelMetadata(Base, TimestampMixin):
     metrics: Mapped[dict] = mapped_column(JSON, nullable=False)  # {"MAE": 1.2, "RMSE": 1.8, "WAPE": 0.12}
     parameters: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="active", nullable=False)
+
+
+class AIConversation(Base, TimestampMixin):
+    __tablename__ = "ai_conversations"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    store_id: Mapped[Optional[int]] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), nullable=True, index=True)
+    role_scope: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(255), default="New Intelligence Session", nullable=False)
+    last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    messages: Mapped[List["AIMessage"]] = relationship(
+        "AIMessage", back_populates="conversation", cascade="all, delete-orphan", order_by="AIMessage.id.asc()"
+    )
+
+
+class AIMessage(Base, TimestampMixin):
+    __tablename__ = "ai_messages"
+
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("ai_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender: Mapped[str] = mapped_column(String(20), nullable=False)  # "user" | "assistant"
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    intent: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    structured_payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+    conversation: Mapped["AIConversation"] = relationship("AIConversation", back_populates="messages")
+
+
+class AIPendingAction(Base, TimestampMixin):
+    __tablename__ = "ai_pending_actions"
+
+    action_token: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    conversation_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ai_conversations.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    store_id: Mapped[Optional[int]] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), nullable=True, index=True)
+    action_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False, index=True)  # pending | confirmed | cancelled | failed
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    affected_records: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    execution_result: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    executed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

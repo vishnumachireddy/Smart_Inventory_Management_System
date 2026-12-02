@@ -39,8 +39,8 @@ export const Movements = () => {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">
+      <div className="pb-1 border-b border-slate-200/60 dark:border-white/[0.06]">
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
           Immutable Stock Ledger History
         </h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -48,40 +48,42 @@ export const Movements = () => {
         </p>
       </div>
 
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white dark:bg-obsidian-900 border border-slate-200/80 dark:border-white/[0.08] rounded-xl shadow-subtle overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 uppercase font-bold border-b border-slate-200 dark:border-slate-800">
+            <thead className="bg-slate-50 dark:bg-obsidian-850 text-slate-500 dark:text-slate-400 font-mono uppercase text-[10px] tracking-wider border-b border-slate-200/80 dark:border-white/[0.06]">
               <tr>
-                <th className="px-6 py-3.5">Timestamp</th>
-                <th className="px-6 py-3.5">Product & SKU</th>
-                <th className="px-6 py-3.5">Movement Type</th>
-                <th className="px-6 py-3.5">Previous Balance</th>
-                <th className="px-6 py-3.5">New Balance</th>
-                <th className="px-6 py-3.5">Batch / Reference</th>
-                <th className="px-6 py-3.5">Performed By</th>
+                <th className="px-5 py-3">Timestamp</th>
+                <th className="px-5 py-3">Product & SKU</th>
+                <th className="px-5 py-3">Movement Type</th>
+                <th className="px-5 py-3">Previous</th>
+                <th className="px-5 py-3">New Balance</th>
+                <th className="px-5 py-3">Batch / Reference</th>
+                <th className="px-5 py-3">Performed By</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
               {movements.map((m) => (
-                <tr key={m.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition">
-                  <td className="px-6 py-4 text-slate-500">
+                <tr key={m.id} className="hover:bg-slate-50/60 dark:hover:bg-white/[0.02] transition">
+                  <td className="px-5 py-3.5 text-slate-500 font-mono text-[11px]">
                     {new Date(m.created_at).toLocaleString()}
                   </td>
-                  <td className="px-6 py-4">
-                    <span className="font-bold text-slate-900 dark:text-white">{m.product_name}</span>
+                  <td className="px-5 py-3.5">
+                    <span className="font-semibold text-slate-900 dark:text-white">{m.product_name}</span>
                     <span className="text-[10px] text-slate-400 font-mono block">{m.product_sku}</span>
                   </td>
-                  <td className="px-6 py-4">{getMovementBadge(m.movement_type, m.quantity)}</td>
-                  <td className="px-6 py-4 font-mono text-slate-500">{m.previous_quantity}</td>
-                  <td className="px-6 py-4 font-mono font-bold text-slate-900 dark:text-white">
+                  <td className="px-5 py-3.5">{getMovementBadge(m.movement_type, m.quantity)}</td>
+                  <td className="px-5 py-3.5 font-mono text-slate-500 tabular-nums">{m.previous_quantity}</td>
+                  <td className="px-5 py-3.5 font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                     {m.new_quantity}
                   </td>
-                  <td className="px-6 py-4">
-                    <span className="font-mono text-slate-700 dark:text-slate-300 block">{m.reference_id || 'N/A'}</span>
+                  <td className="px-5 py-3.5 font-mono text-[11px]">
+                    <span className="text-slate-700 dark:text-slate-300 block">{m.reference_id || 'N/A'}</span>
                     <span className="text-[10px] text-slate-400">{m.notes}</span>
                   </td>
-                  <td className="px-6 py-4 text-slate-600 dark:text-slate-400">{m.performed_by_name}</td>
+                  <td className="px-5 py-3.5 text-slate-600 dark:text-slate-400 font-mono text-[11px]">
+                    {m.performed_by_name}
+                  </td>
                 </tr>
               ))}
             </tbody>

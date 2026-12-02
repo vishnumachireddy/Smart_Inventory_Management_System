@@ -3,7 +3,7 @@ import io
 from typing import List, Dict, Any, Optional
 from datetime import date, datetime, timedelta, timezone
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, case
 from app.models.catalog import Product, Category
 from app.models.inventory import Inventory, StockBatch, StockMovement, MovementType, BatchStatus
 from app.models.sales import Sale, SaleItem, PaymentStatus
@@ -17,53 +17,80 @@ class AnalyticsService:
         today = date.today()
         today_start = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc)
 
-        # Products count
-        total_products = db.query(Product).filter(Product.store_id == store.id).count()
+        # 1. Total products count
+        total_products = db.query(func.count(Product.id)).filter(Product.store_id == store.id).scalar() or 0
 
-        # Inventory aggregates
-        inventories = db.query(Inventory).filter(Inventory.store_id == store.id).all()
-        total_stock = sum(i.quantity_on_hand for i in inventories)
-        
-        # Total inventory valuation
-        products = db.query(Product).filter(Product.store_id == store.id).all()
-        prod_map = {p.id: p for p in products}
-        total_val = sum(i.quantity_on_hand * float(prod_map[i.product_id].purchase_price) for i in inventories if i.product_id in prod_map)
+        # 2. Inventory aggregates (total stock, valuation, low stock, out of stock) in 1 query
+        qty_avail = Inventory.quantity_on_hand - Inventory.quantity_reserved - Inventory.quantity_damaged
+        inv_stats = (
+            db.query(
+                func.coalesce(func.sum(Inventory.quantity_on_hand), 0),
+                func.coalesce(func.sum(Inventory.quantity_on_hand * Product.purchase_price), 0.0),
+                func.count().filter(qty_avail <= 0),
+                func.count().filter(qty_avail > 0, qty_avail <= Product.min_stock_level)
+            )
+            .select_from(Inventory)
+            .join(Product, Inventory.product_id == Product.id)
+            .filter(Inventory.store_id == store.id)
+            .one()
+        )
+        total_stock = inv_stats[0]
+        total_val = float(inv_stats[1])
+        out_of_stock_count = inv_stats[2]
+        low_stock_count = inv_stats[3]
 
-        # Low stock & out of stock
-        low_stock_count = 0
-        out_of_stock_count = 0
-        for i in inventories:
-            p = prod_map.get(i.product_id)
-            if not p:
-                continue
-            avail = i.quantity_available
-            if avail <= 0:
-                out_of_stock_count += 1
-            elif avail <= p.min_stock_level:
-                low_stock_count += 1
+        # 3. Expiring batches & expired in 1 query
+        batch_stats = (
+            db.query(
+                func.count().filter(StockBatch.expiry_date >= today, StockBatch.expiry_date <= today + timedelta(days=30)),
+                func.count().filter(StockBatch.expiry_date < today)
+            )
+            .filter(StockBatch.store_id == store.id, StockBatch.current_quantity > 0)
+            .one()
+        )
+        expiring_soon_count = batch_stats[0]
+        expired_batches_count = batch_stats[1]
 
-        # Expiring batches & expired
-        batches = db.query(StockBatch).filter(StockBatch.store_id == store.id, StockBatch.current_quantity > 0).all()
-        expiring_soon_count = sum(1 for b in batches if 0 <= (b.expiry_date - today).days <= 30)
-        expired_batches_count = sum(1 for b in batches if (b.expiry_date - today).days < 0)
-
-        # Sales metrics
-        sales = db.query(Sale).filter(Sale.store_id == store.id, Sale.payment_status == PaymentStatus.PAID).all()
-        total_sales_count = len(sales)
-        total_revenue = sum(float(s.total_amount) for s in sales)
-        total_cost = sum(float(s.total_cost_amount) for s in sales)
-        total_tax = sum(float(s.tax_amount) for s in sales)
+        # 4. Total sales aggregates & today's revenue in a single consolidated query
+        sales_stats = (
+            db.query(
+                func.count(Sale.id),
+                func.coalesce(func.sum(Sale.total_amount), 0.0),
+                func.coalesce(func.sum(Sale.total_cost_amount), 0.0),
+                func.coalesce(func.sum(Sale.tax_amount), 0.0),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (Sale.created_at >= today_start, Sale.total_amount),
+                            else_=0.0
+                        )
+                    ),
+                    0.0
+                )
+            )
+            .filter(Sale.store_id == store.id, Sale.payment_status == PaymentStatus.PAID)
+            .one()
+        )
+        total_sales_count = sales_stats[0]
+        total_revenue = float(sales_stats[1])
+        total_cost = float(sales_stats[2])
+        total_tax = float(sales_stats[3])
         estimated_gross_profit = total_revenue - total_tax - total_cost
+        today_revenue = float(sales_stats[4])
 
-        # Today's revenue
-        today_sales = [s for s in sales if s.created_at.date() == today]
-        today_revenue = sum(float(s.total_amount) for s in today_sales)
-
-        # Pending purchase orders
-        pending_po_count = db.query(PurchaseOrder).filter(
-            PurchaseOrder.store_id == store.id,
-            PurchaseOrder.status.in_([PurchaseOrderStatus.PENDING, PurchaseOrderStatus.APPROVED, PurchaseOrderStatus.PARTIALLY_RECEIVED])
-        ).count()
+        # 6. Pending purchase orders count
+        pending_po_count = (
+            db.query(func.count(PurchaseOrder.id))
+            .filter(
+                PurchaseOrder.store_id == store.id,
+                PurchaseOrder.status.in_([
+                    PurchaseOrderStatus.PENDING,
+                    PurchaseOrderStatus.APPROVED,
+                    PurchaseOrderStatus.PARTIALLY_RECEIVED
+                ])
+            )
+            .scalar() or 0
+        )
 
         return {
             "total_products": total_products,
@@ -71,7 +98,7 @@ class AnalyticsService:
             "total_inventory_valuation": round(total_val, 2),
             "total_sales_count": total_sales_count,
             "total_revenue": round(total_revenue, 2),
-            "today_revenue": round(today_revenue, 2),
+            "today_revenue": round(float(today_revenue), 2),
             "estimated_gross_profit": round(estimated_gross_profit, 2),
             "low_stock_count": low_stock_count,
             "out_of_stock_count": out_of_stock_count,
@@ -84,89 +111,103 @@ class AnalyticsService:
     def get_sales_overview_trend(db: Session, store: Store, days: int = 14) -> List[dict]:
         today = date.today()
         start_date = today - timedelta(days=days - 1)
+        start_datetime = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc)
 
-        sales = db.query(Sale).filter(
-            Sale.store_id == store.id,
-            Sale.payment_status == PaymentStatus.PAID,
-            func.date(Sale.created_at) >= start_date
-        ).all()
+        # Fast aggregate query grouped by date
+        trend_rows = (
+            db.query(
+                func.date(Sale.created_at).label("sale_date"),
+                func.coalesce(func.sum(Sale.total_amount), 0.0).label("revenue"),
+                func.count(Sale.id).label("orders_count"),
+                func.coalesce(func.sum(Sale.total_amount - Sale.tax_amount - Sale.total_cost_amount), 0.0).label("profit")
+            )
+            .filter(
+                Sale.store_id == store.id,
+                Sale.payment_status == PaymentStatus.PAID,
+                Sale.created_at >= start_datetime
+            )
+            .group_by(func.date(Sale.created_at))
+            .all()
+        )
 
-        daily_data = {}
+        row_map = {str(r[0]): r for r in trend_rows}
+
+        daily_data = []
         for i in range(days):
             d = (start_date + timedelta(days=i)).strftime("%Y-%m-%d")
-            daily_data[d] = {"date": d, "revenue": 0.0, "orders_count": 0, "profit": 0.0}
+            r = row_map.get(d)
+            if r:
+                daily_data.append({
+                    "date": d,
+                    "revenue": round(float(r[1]), 2),
+                    "orders_count": int(r[2]),
+                    "profit": round(float(r[3]), 2)
+                })
+            else:
+                daily_data.append({"date": d, "revenue": 0.0, "orders_count": 0, "profit": 0.0})
 
-        for s in sales:
-            d_str = s.created_at.strftime("%Y-%m-%d")
-            if d_str in daily_data:
-                rev = float(s.total_amount)
-                cost = float(s.total_cost_amount)
-                tax = float(s.tax_amount)
-                daily_data[d_str]["revenue"] += rev
-                daily_data[d_str]["orders_count"] += 1
-                daily_data[d_str]["profit"] += (rev - tax - cost)
-
-        return list(daily_data.values())
+        return daily_data
 
     @staticmethod
     def get_sales_by_category(db: Session, store: Store) -> List[dict]:
-        categories = db.query(Category).filter(Category.store_id == store.id).all()
-        cat_map = {c.id: c.name for c in categories}
-        cat_sales = {c.name: 0.0 for c in categories}
-        cat_sales["Other"] = 0.0
-
-        sale_items = (
-            db.query(SaleItem, Product)
-            .join(Product, SaleItem.product_id == Product.id)
+        cat_rows = (
+            db.query(
+                func.coalesce(Category.name, "Other").label("category_name"),
+                func.coalesce(func.sum(SaleItem.total_price), 0.0).label("sales_value")
+            )
+            .select_from(SaleItem)
             .join(Sale, SaleItem.sale_id == Sale.id)
+            .join(Product, SaleItem.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
             .filter(Sale.store_id == store.id, Sale.payment_status == PaymentStatus.PAID)
+            .group_by(Category.name)
+            .order_by(func.sum(SaleItem.total_price).desc())
             .all()
         )
 
-        total_value = 0.0
-        for item, prod in sale_items:
-            cat_name = cat_map.get(prod.category_id, "Other")
-            val = float(item.total_price)
-            cat_sales[cat_name] = cat_sales.get(cat_name, 0.0) + val
-            total_value += val
-
+        total_value = sum(float(r[1]) for r in cat_rows)
         results = []
-        for name, val in cat_sales.items():
-            if val > 0 or len(cat_sales) <= 5:
-                pct = round((val / total_value * 100.0), 1) if total_value > 0 else 0.0
-                results.append({
-                    "category_name": name,
-                    "sales_value": round(val, 2),
-                    "percentage": pct
-                })
+        for r in cat_rows:
+            val = float(r[1])
+            pct = round((val / total_value * 100.0), 1) if total_value > 0 else 0.0
+            results.append({
+                "category_name": r[0],
+                "sales_value": round(val, 2),
+                "percentage": pct
+            })
 
-        return sorted(results, key=lambda x: x["sales_value"], reverse=True)
+        return results
 
     @staticmethod
     def get_top_selling_products(db: Session, store: Store, limit: int = 5) -> List[dict]:
-        sale_items = (
-            db.query(SaleItem, Product)
-            .join(Product, SaleItem.product_id == Product.id)
+        top_rows = (
+            db.query(
+                Product.id.label("product_id"),
+                Product.name.label("product_name"),
+                Product.sku.label("sku"),
+                func.sum(SaleItem.quantity).label("units_sold"),
+                func.coalesce(func.sum(SaleItem.total_price), 0.0).label("revenue")
+            )
+            .select_from(SaleItem)
             .join(Sale, SaleItem.sale_id == Sale.id)
+            .join(Product, SaleItem.product_id == Product.id)
             .filter(Sale.store_id == store.id, Sale.payment_status == PaymentStatus.PAID)
+            .group_by(Product.id, Product.name, Product.sku)
+            .order_by(func.sum(SaleItem.total_price).desc())
+            .limit(limit)
             .all()
         )
 
-        agg = {}
-        for item, prod in sale_items:
-            if prod.id not in agg:
-                agg[prod.id] = {
-                    "product_id": prod.id,
-                    "product_name": prod.name,
-                    "sku": prod.sku,
-                    "units_sold": 0,
-                    "revenue": 0.0
-                }
-            agg[prod.id]["units_sold"] += item.quantity
-            agg[prod.id]["revenue"] += float(item.total_price)
-
-        top_list = sorted(agg.values(), key=lambda x: x["revenue"], reverse=True)[:limit]
-        return top_list
+        return [
+            {
+                "product_id": r[0],
+                "product_name": r[1],
+                "sku": r[2],
+                "units_sold": int(r[3]),
+                "revenue": round(float(r[4]), 2)
+            }
+            for r in top_rows
+        ]
 
     @staticmethod
     def generate_csv_report(db: Session, store: Store, report_type: str) -> str:

@@ -87,13 +87,49 @@ class InventoryIntelligenceResponse(BaseModel):
 
 
 class AssistantQueryRequest(BaseModel):
-    question: str = Field(..., min_length=2, max_length=500)
+    question: str = Field(..., min_length=1, max_length=1000)
+    conversation_id: Optional[int] = None
+    target_store_id: Optional[int] = None
 
 
 class AssistantQueryResponse(BaseModel):
+    conversation_id: Optional[int] = None
     question: str
     answer: str
     intent: str
+    blocked: bool = False
     data_summary: Optional[Dict[str, Any]] = None
+    tables: List[Dict[str, Any]] = []
+    charts: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    source_timestamp: Optional[str] = None
+    provider_meta: Optional[Dict[str, Any]] = None
+    proposed_action: Optional[Dict[str, Any]] = None
     recommendations: Optional[List[str]] = None
     suggested_actions: Optional[List[Dict[str, str]]] = None
+
+
+class AIConversationSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    role_scope: str
+    store_id: Optional[int] = None
+    last_message_at: datetime
+    created_at: datetime
+
+
+class AIMessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sender: str
+    content: str
+    intent: Optional[str] = None
+    structured_payload: Optional[Dict[str, Any]] = None
+    created_at: datetime
+
+
+class AIConversationDetailResponse(AIConversationSummary):
+    messages: List[AIMessageResponse] = []

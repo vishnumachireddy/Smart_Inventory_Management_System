@@ -37,6 +37,7 @@ class Sale(Base, TimestampMixin):
 
     items: Mapped[List["SaleItem"]] = relationship("SaleItem", back_populates="sale", cascade="all, delete-orphan")
     returns: Mapped[List["SaleReturn"]] = relationship("SaleReturn", back_populates="sale")
+    cashier: Mapped[Optional["app.models.auth.User"]] = relationship("app.models.auth.User", foreign_keys=[cashier_user_id])
 
 
 class SaleItem(Base, TimestampMixin):

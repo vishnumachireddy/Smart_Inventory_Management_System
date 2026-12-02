@@ -6,31 +6,35 @@ def test_health_check(client):
     assert data["app"] == "StockSense"
 
 
-def test_user_registration_and_login(client, test_store):
-    # Register new user
+def test_direct_public_register_disabled_and_manager_login(client, test_admin_user, test_store):
+    # Direct immediate /auth/register bypass must be blocked
     reg_payload = {
         "email": "newuser@stocksense.com",
         "username": "newuser",
         "password": "securepassword123",
         "full_name": "New User",
-        "role": "staff"
+        "role": "manager"
     }
     reg_res = client.post("/api/v1/auth/register", json=reg_payload)
-    assert reg_res.status_code == 201
-    reg_data = reg_res.json()
-    assert "access_token" in reg_data
-    assert reg_data["user"]["email"] == "newuser@stocksense.com"
+    assert reg_res.status_code == 403
 
-    # Login
+    # Legacy /admin-login endpoint must not exist
+    assert client.post("/api/v1/auth/admin-login", json={
+        "username_or_email": test_admin_user.email,
+        "password": "password123"
+    }).status_code == 404
+
+    # Valid manager login works
     login_payload = {
-        "username_or_email": "newuser@stocksense.com",
-        "password": "securepassword123"
+        "username_or_email": test_admin_user.email,
+        "password": "password123"
     }
-    login_res = client.post("/api/v1/auth/login", json=login_payload)
+    login_res = client.post("/api/v1/auth/manager-login", json=login_payload)
     assert login_res.status_code == 200
     login_data = login_res.json()
     assert "access_token" in login_data
-    assert login_data["user"]["username"] == "newuser"
+    assert login_data["user"]["username"] == test_admin_user.username
+    assert login_data["user"]["role"] == "manager"
 
 
 def test_invalid_login(client):

@@ -32,6 +32,7 @@ class PurchaseOrder(Base, TimestampMixin):
     supplier: Mapped["Supplier"] = relationship("Supplier", back_populates="purchase_orders")
     items: Mapped[List["PurchaseOrderItem"]] = relationship("PurchaseOrderItem", back_populates="purchase_order", cascade="all, delete-orphan")
     goods_receipts: Mapped[List["GoodsReceipt"]] = relationship("GoodsReceipt", back_populates="purchase_order")
+    created_by: Mapped[Optional["app.models.auth.User"]] = relationship("app.models.auth.User", foreign_keys=[created_by_user_id])
 
 
 class PurchaseOrderItem(Base, TimestampMixin):

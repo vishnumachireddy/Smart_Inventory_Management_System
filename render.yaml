@@ -19,5 +19,29 @@ services:
         sync: false # Set to Neon PostgreSQL Connection String (e.g. postgresql+psycopg://user:pass@ep-xyz.us-east-2.aws.neon.tech/neondb?sslmode=require)
       - key: SECRET_KEY
         generateValue: true
+      - key: FRONTEND_BASE_URL
+        sync: false # Set in Render dashboard to your exact production Vercel frontend URL (e.g. https://your-app.vercel.app)
       - key: ALLOWED_ORIGINS
-        value: "https://stocksense.vercel.app,http://localhost:5173"
+        sync: false # Set in Render dashboard to your exact production Vercel frontend URL
+      - key: SMTP_HOST
+        value: smtp-relay.brevo.com
+      - key: SMTP_PORT
+        value: 587
+      - key: SMTP_USERNAME
+        sync: false # Set in Render dashboard (Brevo SMTP login)
+      - key: SMTP_PASSWORD
+        sync: false # Set in Render dashboard (Brevo SMTP key)
+      - key: SMTP_FROM_EMAIL
+        sync: false # Set in Render dashboard (verified sender address)
+      - key: SMTP_USE_TLS
+        value: true
+      - key: SEED_PLATFORM_ADMIN_PASSWORD
+        sync: false # Optional in production; if unset, random high-entropy credentials are generated
+      - key: SEED_MANAGER_PASSWORD
+        sync: false
+      - key: SEED_STAFF_PASSWORD
+        sync: false
+      - key: AI_PROVIDER
+        value: local # Optional: local | groq | gemini
+      - key: AI_API_KEY
+        sync: false # Optional external LLM provider key

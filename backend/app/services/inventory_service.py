@@ -12,28 +12,42 @@ from app.schemas.inventory import StockAdjustmentCreate, StockBatchCreate
 class InventoryService:
     @staticmethod
     def get_inventory_summary(db: Session, store: Store, search: Optional[str] = None) -> List[dict]:
-        query = db.query(Product).filter(Product.store_id == store.id)
+        from collections import defaultdict
+        from sqlalchemy.orm import joinedload
+
+        query = db.query(Product).options(joinedload(Product.category)).filter(Product.store_id == store.id)
         if search:
             fmt = f"%{search}%"
             query = query.filter((Product.name.ilike(fmt)) | (Product.sku.ilike(fmt)))
 
         products = query.order_by(Product.name.asc()).all()
-        results = []
-        today = date.today()
+        if not products:
+            return []
 
+        # Batch-fetch all inventories for this store in a single query
+        all_inventories = db.query(Inventory).filter(Inventory.store_id == store.id).all()
+        inv_map = {i.product_id: i for i in all_inventories}
+
+        # Batch-fetch all active batches for this store in a single query
+        all_batches = (
+            db.query(StockBatch)
+            .filter(StockBatch.store_id == store.id, StockBatch.current_quantity > 0)
+            .order_by(StockBatch.expiry_date.asc())
+            .all()
+        )
+        batch_map = defaultdict(list)
+        for b in all_batches:
+            batch_map[b.product_id].append(b)
+
+        results = []
         for p in products:
-            inv = db.query(Inventory).filter(Inventory.store_id == store.id, Inventory.product_id == p.id).first()
+            inv = inv_map.get(p.id)
             q_hand = inv.quantity_on_hand if inv else 0
             q_res = inv.quantity_reserved if inv else 0
             q_dam = inv.quantity_damaged if inv else 0
             q_avail = max(0, q_hand - q_res - q_dam)
 
-            batches = (
-                db.query(StockBatch)
-                .filter(StockBatch.store_id == store.id, StockBatch.product_id == p.id, StockBatch.current_quantity > 0)
-                .order_by(StockBatch.expiry_date.asc())
-                .all()
-            )
+            batches = batch_map.get(p.id, [])
             nearest_expiry = batches[0].expiry_date if batches else None
 
             if q_avail <= 0:
@@ -126,18 +140,21 @@ class InventoryService:
         )
         db.add(movement)
         db.commit()
-        db.refresh(movement)
+        movement.product = product
+        movement.batch = batch
         return movement
 
     @staticmethod
     def get_batches(db: Session, store: Store, product_id: Optional[int] = None, filter_status: Optional[str] = None) -> List[dict]:
-        query = db.query(StockBatch).filter(StockBatch.store_id == store.id)
+        from sqlalchemy.orm import joinedload
+        query = db.query(StockBatch).options(joinedload(StockBatch.product)).filter(StockBatch.store_id == store.id)
         if product_id:
             query = query.filter(StockBatch.product_id == product_id)
 
         batches = query.order_by(StockBatch.expiry_date.asc()).all()
         today = date.today()
         results = []
+        needs_commit = False
 
         for b in batches:
             days_left = (b.expiry_date - today).days
@@ -146,7 +163,7 @@ class InventoryService:
             # Auto-update status if expired
             if is_expired and b.status != BatchStatus.EXPIRED:
                 b.status = BatchStatus.EXPIRED
-                db.commit()
+                needs_commit = True
 
             if filter_status == "expiring_soon" and (days_left < 0 or days_left > 30):
                 continue
@@ -170,18 +187,31 @@ class InventoryService:
                 "is_expired": is_expired,
                 "created_at": b.created_at
             })
+
+        if needs_commit:
+            db.commit()
+
         return results
 
     @staticmethod
     def get_stock_movements(db: Session, store: Store, product_id: Optional[int] = None, limit: int = 100) -> List[dict]:
-        query = db.query(StockMovement).filter(StockMovement.store_id == store.id)
+        from sqlalchemy.orm import joinedload
+        query = (
+            db.query(StockMovement)
+            .options(
+                joinedload(StockMovement.product),
+                joinedload(StockMovement.batch),
+                joinedload(StockMovement.performer)
+            )
+            .filter(StockMovement.store_id == store.id)
+        )
         if product_id:
             query = query.filter(StockMovement.product_id == product_id)
 
         movements = query.order_by(StockMovement.id.desc()).limit(limit).all()
         results = []
         for m in movements:
-            performer = db.query(User).filter(User.id == m.performed_by_user_id).first() if m.performed_by_user_id else None
+            performer_name = m.performer.full_name if m.performer else "System"
             results.append({
                 "id": m.id,
                 "store_id": m.store_id,
@@ -198,7 +228,7 @@ class InventoryService:
                 "reference_type": m.reference_type,
                 "reference_id": m.reference_id,
                 "notes": m.notes,
-                "performed_by_name": performer.full_name if performer else "System",
+                "performed_by_name": performer_name,
                 "created_at": m.created_at
             })
         return results

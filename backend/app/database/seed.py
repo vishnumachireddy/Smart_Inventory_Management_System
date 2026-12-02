@@ -2,9 +2,12 @@ import os
 os.environ["SQLALCHEMY_NO_CYTHON"] = "1"
 
 import random
+import secrets
 from datetime import date, datetime, timedelta, timezone
+from sqlalchemy import func
+from app.core.config import settings
 from app.database.connection import SessionLocal
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, verify_password
 from app.models.auth import User, Store, StoreMembership, UserRole
 from app.models.catalog import Category, Product, ProductStatus
 from app.models.supplier import Supplier, SupplierProduct, SupplierStatus
@@ -12,6 +15,35 @@ from app.models.inventory import Inventory, StockBatch, StockMovement, BatchStat
 from app.models.purchase import PurchaseOrder, PurchaseOrderItem, GoodsReceipt, GoodsReceiptItem, PurchaseOrderStatus
 from app.models.sales import Sale, SaleItem, SaleBatchAllocation, PaymentMethod, PaymentStatus
 from app.services.notification_service import NotificationService
+
+
+def _is_truthy(val: str) -> bool:
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve_seed_password(env_var: str, dev_default: str) -> str:
+    """Return explicit env password, dev default in non-prod, or high-entropy random secret in production."""
+    configured = os.environ.get(env_var, "").strip()
+    if configured:
+        return configured
+    if settings.APP_ENV.strip().lower() == "production":
+        return secrets.token_urlsafe(24)
+    return dev_default
+
+
+def _sync_seeded_password(user: User, env_var: str, dev_default: str) -> None:
+    """Rotate weak demo passwords in production or when rotation is explicitly requested."""
+    is_prod = settings.APP_ENV.strip().lower() == "production"
+    rotate_all = _is_truthy(os.environ.get("ROTATE_SEEDED_PASSWORDS", ""))
+    override = os.environ.get(env_var, "").strip()
+    if not (is_prod or rotate_all or override):
+        return
+
+    has_weak_demo_pwd = verify_password(dev_default, user.hashed_password)
+    if has_weak_demo_pwd or rotate_all or (override and not verify_password(override, user.hashed_password)):
+        new_password = override or (secrets.token_urlsafe(24) if (is_prod or rotate_all) else dev_default)
+        user.hashed_password = get_password_hash(new_password)
+        print(f"Rotated seeded credentials for account: {user.username}")
 
 
 def seed_database():
@@ -36,21 +68,47 @@ def seed_database():
             db.flush()
             print("Created Default Store: StockSense Central Supermarket")
 
-        # 2. Users
+        # 2. Users (Strictly 3 roles: PLATFORM_ADMIN, MANAGER, STAFF)
+        platform_email = os.environ.get("SEED_PLATFORM_ADMIN_EMAIL", "smartadmin4@gmail.com").strip().lower()
+        p_admin = (
+            db.query(User)
+            .filter((func.lower(User.email) == platform_email) | (User.username == "platform_admin"))
+            .first()
+        )
+        if not p_admin:
+            p_admin = User(
+                email=platform_email,
+                username="platform_admin",
+                hashed_password=get_password_hash(_resolve_seed_password("SEED_PLATFORM_ADMIN_PASSWORD", "smartadmin123")),
+                full_name="StockSense Platform Root",
+                role=UserRole.PLATFORM_ADMIN,
+                is_active=True,
+                is_superuser=True,
+                requires_password_setup=False,
+            )
+            db.add(p_admin)
+            db.flush()
+            print("Created Platform Admin: platform_admin (platform_admin)")
+        else:
+            if p_admin.email != platform_email:
+                p_admin.email = platform_email
+            _sync_seeded_password(p_admin, "SEED_PLATFORM_ADMIN_PASSWORD", "smartadmin123")
+            if verify_password("platform123", p_admin.hashed_password):
+                _sync_seeded_password(p_admin, "SEED_PLATFORM_ADMIN_PASSWORD", "platform123")
+
         users_data = [
-            ("admin@stocksense.com", "admin", "admin123", "Nandan Adhikari (Admin)", UserRole.ADMIN, True),
-            ("manager@stocksense.com", "manager", "manager123", "Sarah Jenkins (Store Manager)", UserRole.MANAGER, False),
-            ("staff@stocksense.com", "staff", "staff123", "Alex Rivera (POS Cashier)", UserRole.STAFF, False),
+            ("manager@stocksense.com", "manager", "SEED_MANAGER_PASSWORD", "manager123", "Sarah Jenkins (Store Manager)", UserRole.MANAGER, False),
+            ("staff@stocksense.com", "staff", "SEED_STAFF_PASSWORD", "staff123", "Alex Rivera (POS Cashier)", UserRole.STAFF, False),
         ]
 
         users = {}
-        for email, username, pwd, name, role, is_super in users_data:
+        for email, username, env_var, dev_pwd, name, role, is_super in users_data:
             user = db.query(User).filter(User.email == email).first()
             if not user:
                 user = User(
                     email=email,
                     username=username,
-                    hashed_password=get_password_hash(pwd),
+                    hashed_password=get_password_hash(_resolve_seed_password(env_var, dev_pwd)),
                     full_name=name,
                     role=role,
                     is_active=True,
@@ -67,6 +125,8 @@ def seed_database():
                 )
                 db.add(membership)
                 print(f"Created user: {username} ({role.value})")
+            else:
+                _sync_seeded_password(user, env_var, dev_pwd)
             users[username] = user
 
         # 3. Categories
@@ -225,6 +285,7 @@ def seed_database():
                 db.add(inv)
 
                 # Initial stock movement
+                init_seed_dt = datetime.combine(today - timedelta(days=31), datetime.min.time(), tzinfo=timezone.utc)
                 mv = StockMovement(
                     store_id=store.id,
                     product_id=prod.id,
@@ -236,7 +297,9 @@ def seed_database():
                     unit_cost=p_price,
                     reference_type="initial_seed",
                     notes="Initial system seed batch",
-                    performed_by_user_id=users["admin"].id
+                    performed_by_user_id=users["manager"].id,
+                    created_at=init_seed_dt,
+                    updated_at=init_seed_dt
                 )
                 db.add(mv)
 
@@ -253,13 +316,14 @@ def seed_database():
             cashier_id = users["staff"].id
 
             all_prods = list(products.values())
+            batch_lookup = {b.product_id: b for b in db.query(StockBatch).filter(StockBatch.store_id == store.id).all()}
             invoice_counter = 1000
 
             for d in range(30, 0, -1):
                 day_date = today - timedelta(days=d)
-                # Weekends have more sales volume
+                # Weekends have slightly more volume
                 is_weekend = day_date.weekday() in [5, 6]
-                orders_count = random.randint(12, 20) if is_weekend else random.randint(6, 12)
+                orders_count = random.randint(3, 5) if is_weekend else random.randint(2, 3)
 
                 for order_idx in range(orders_count):
                     invoice_counter += 1
@@ -270,8 +334,8 @@ def seed_database():
                     ) + timedelta(hours=random.randint(8, 20), minutes=random.randint(0, 59))
                     created_dt = created_dt.replace(tzinfo=timezone.utc)
 
-                    # 1 to 4 items per sale
-                    num_items = random.randint(1, 4)
+                    # 1 to 3 items per sale
+                    num_items = random.randint(1, 3)
                     selected_prods = random.sample(all_prods, min(num_items, len(all_prods)))
 
                     sale = Sale(
@@ -292,7 +356,6 @@ def seed_database():
                         updated_at=created_dt
                     )
                     db.add(sale)
-                    db.flush()
 
                     sub = 0.0
                     cost_tot = 0.0
@@ -308,7 +371,7 @@ def seed_database():
                         line_cost = qty * c_price
 
                         sale_item = SaleItem(
-                            sale_id=sale.id,
+                            sale=sale,
                             product_id=p.id,
                             quantity=qty,
                             unit_price=u_price,
@@ -320,13 +383,12 @@ def seed_database():
                             updated_at=created_dt
                         )
                         db.add(sale_item)
-                        db.flush()
 
-                        # Pick first batch
-                        first_batch = db.query(StockBatch).filter(StockBatch.product_id == p.id).first()
+                        # Pick first batch from cache
+                        first_batch = batch_lookup.get(p.id)
                         if first_batch:
                             alloc = SaleBatchAllocation(
-                                sale_item_id=sale_item.id,
+                                sale_item=sale_item,
                                 batch_id=first_batch.id,
                                 quantity=qty,
                                 unit_cost=c_price,
@@ -334,6 +396,25 @@ def seed_database():
                                 updated_at=created_dt
                             )
                             db.add(alloc)
+
+                        # Record historical stock movement for sale
+                        mv_sale = StockMovement(
+                            store_id=store.id,
+                            product_id=p.id,
+                            batch_id=first_batch.id if first_batch else None,
+                            movement_type=MovementType.SALE,
+                            quantity=-qty,
+                            previous_quantity=50,
+                            new_quantity=50 - qty,
+                            unit_cost=c_price,
+                            reference_type="sale",
+                            reference_id=inv_num,
+                            notes=f"Sold {qty} units under invoice {inv_num}",
+                            performed_by_user_id=cashier_id,
+                            created_at=created_dt,
+                            updated_at=created_dt
+                        )
+                        db.add(mv_sale)
 
                         sub += line_tot
                         tax_tot += line_tax
@@ -344,7 +425,7 @@ def seed_database():
                     sale.total_amount = sub + tax_tot
                     sale.total_cost_amount = cost_tot
 
-            db.commit()
+                db.commit()
             print(f"Generated {invoice_counter - 1000} historical sales records across 30 days.")
 
         # 7. Create Sample Purchase Orders
@@ -360,7 +441,7 @@ def seed_database():
                 total_amount=302.4,
                 expected_delivery_date=today + timedelta(days=3),
                 notes="Weekly restock for Dairy & Produce",
-                created_by_user_id=users["admin"].id
+                created_by_user_id=users["manager"].id
             )
             db.add(po)
             db.flush()
@@ -378,6 +459,129 @@ def seed_database():
             db.add(po_item)
             db.commit()
             print("Created sample pending purchase order: PO-2026-0001")
+
+        # 7.1 Historical Purchase Receipts & Adjustments for Activity Calendar testing
+        gr_count = db.query(GoodsReceipt).filter(GoodsReceipt.store_id == store.id).count()
+        if gr_count == 0:
+            # Historical PO 2 weeks ago
+            po_hist_date = today - timedelta(days=16)
+            po_hist = PurchaseOrder(
+                store_id=store.id,
+                po_number=f"PO-{today.year}-0002",
+                supplier_id=list(suppliers.values())[0].id,
+                status=PurchaseOrderStatus.RECEIVED,
+                subtotal=168.0,
+                tax_amount=13.44,
+                total_amount=181.44,
+                expected_delivery_date=po_hist_date,
+                notes="Mid-month replenishment",
+                created_by_user_id=users["manager"].id,
+                created_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(po_hist)
+            db.flush()
+
+            prod_milk = list(products.values())[0]
+            po_item_hist = PurchaseOrderItem(
+                purchase_order_id=po_hist.id,
+                product_id=prod_milk.id,
+                quantity_ordered=60,
+                quantity_received=60,
+                unit_cost=float(prod_milk.purchase_price),
+                tax_rate=8.0,
+                total_cost=60 * float(prod_milk.purchase_price) * 1.08,
+                created_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(po_item_hist)
+            db.flush()
+
+            gr = GoodsReceipt(
+                store_id=store.id,
+                purchase_order_id=po_hist.id,
+                receipt_number="GRN-2026-0001",
+                received_date=po_hist_date,
+                notes="Standard intake verified",
+                received_by_user_id=users["manager"].id,
+                created_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(gr)
+            db.flush()
+
+            gr_item = GoodsReceiptItem(
+                goods_receipt_id=gr.id,
+                purchase_order_item_id=po_item_hist.id,
+                product_id=prod_milk.id,
+                quantity_received=60,
+                batch_number="B-MILK-HIST01",
+                manufacturing_date=po_hist_date - timedelta(days=2),
+                expiry_date=po_hist_date + timedelta(days=25),
+                unit_cost=float(prod_milk.purchase_price),
+                created_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(gr_item)
+
+            mv_gr = StockMovement(
+                store_id=store.id,
+                product_id=prod_milk.id,
+                movement_type=MovementType.PURCHASE,
+                quantity=60,
+                previous_quantity=30,
+                new_quantity=90,
+                unit_cost=float(prod_milk.purchase_price),
+                reference_type="purchase_order",
+                reference_id=po_hist.po_number,
+                notes=f"Received against {po_hist.po_number}",
+                performed_by_user_id=users["manager"].id,
+                created_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(po_hist_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(mv_gr)
+
+            # Historical Damaged stock write-off (6 days ago)
+            dam_date = today - timedelta(days=6)
+            prod_banana = [p for p in products.values() if "BANANA" in p.sku][0]
+            mv_dam = StockMovement(
+                store_id=store.id,
+                product_id=prod_banana.id,
+                movement_type=MovementType.DAMAGE,
+                quantity=-4,
+                previous_quantity=45,
+                new_quantity=41,
+                unit_cost=float(prod_banana.purchase_price),
+                reference_type="manual_adjustment",
+                reference_id="SPOILAGE_DISPOSAL",
+                notes="Overripe fruit discarded per audit",
+                performed_by_user_id=users["manager"].id,
+                created_at=datetime.combine(dam_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(dam_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(mv_dam)
+
+            # Customer return restock (3 days ago)
+            ret_date = today - timedelta(days=3)
+            prod_water = [p for p in products.values() if "WATER" in p.sku][0]
+            mv_ret = StockMovement(
+                store_id=store.id,
+                product_id=prod_water.id,
+                movement_type=MovementType.RETURN,
+                quantity=2,
+                previous_quantity=60,
+                new_quantity=62,
+                unit_cost=float(prod_water.purchase_price),
+                reference_type="sale_return",
+                reference_id="RET-20261123-0001",
+                notes="Unopened bottles returned by customer",
+                performed_by_user_id=users["staff"].id,
+                created_at=datetime.combine(ret_date, datetime.min.time(), tzinfo=timezone.utc),
+                updated_at=datetime.combine(ret_date, datetime.min.time(), tzinfo=timezone.utc)
+            )
+            db.add(mv_ret)
+            db.commit()
+            print("Seeded historical GoodsReceipt, Damaged write-off, and Customer Return movements.")
 
         # 8. Trigger Smart Alerts Sync
         NotificationService.sync_alerts(db, store)

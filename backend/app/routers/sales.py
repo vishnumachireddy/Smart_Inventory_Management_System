@@ -1,10 +1,10 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from app.database.connection import get_db
-from app.core.permissions import get_current_user, get_current_store, require_any_role, require_manager_or_admin
+from app.core.permissions import get_current_user, get_current_store, require_any_role, require_manager
 from app.models.auth import User, Store
-from app.models.sales import Sale, SaleReturn
+from app.models.sales import Sale, SaleItem, SaleBatchAllocation, SaleReturn
 from app.schemas.sales import (
     CheckoutRequest,
     SaleResponse,
@@ -16,8 +16,8 @@ from app.services.sales_service import SalesService
 router = APIRouter(prefix="/sales", tags=["Sales & Billing"])
 
 
-def serialize_sale(sale: Sale, db: Session) -> dict:
-    cashier = db.query(User).filter(User.id == sale.cashier_user_id).first() if sale.cashier_user_id else None
+def serialize_sale(sale: Sale, db: Optional[Session] = None) -> dict:
+    cashier_name = sale.cashier.full_name if getattr(sale, "cashier", None) else "Self-Checkout"
     return {
         "id": sale.id,
         "store_id": sale.store_id,
@@ -32,7 +32,7 @@ def serialize_sale(sale: Sale, db: Session) -> dict:
         "gross_profit": float(sale.total_amount - sale.tax_amount - sale.total_cost_amount),
         "payment_method": sale.payment_method,
         "payment_status": sale.payment_status,
-        "cashier_name": cashier.full_name if cashier else "Self-Checkout",
+        "cashier_name": cashier_name,
         "notes": sale.notes,
         "items": [
             {
@@ -62,6 +62,18 @@ def serialize_sale(sale: Sale, db: Session) -> dict:
     }
 
 
+def _sales_eager_query(db: Session, store_id: int):
+    return (
+        db.query(Sale)
+        .filter(Sale.store_id == store_id)
+        .options(
+            joinedload(Sale.cashier),
+            selectinload(Sale.items).joinedload(SaleItem.product),
+            selectinload(Sale.items).selectinload(SaleItem.batch_allocations).joinedload(SaleBatchAllocation.batch)
+        )
+    )
+
+
 @router.post("/checkout", response_model=SaleResponse, status_code=status.HTTP_201_CREATED)
 def checkout(
     checkout_in: CheckoutRequest,
@@ -69,8 +81,12 @@ def checkout(
     current_user: User = Depends(require_any_role),
     db: Session = Depends(get_db)
 ):
+    from app.core.cache import backend_cache
     sale = SalesService.process_checkout(db, store, checkout_in, cashier_id=current_user.id)
-    return serialize_sale(sale, db)
+    # Invalidate cache for this store across sales and inventory
+    backend_cache.invalidate_store(store.id)
+    sale.cashier = current_user
+    return serialize_sale(sale)
 
 
 @router.get("", response_model=List[SaleResponse])
@@ -79,8 +95,16 @@ def list_sales(
     store: Store = Depends(get_current_store),
     db: Session = Depends(get_db)
 ):
-    sales = db.query(Sale).filter(Sale.store_id == store.id).order_by(Sale.id.desc()).limit(limit).all()
-    return [serialize_sale(s, db) for s in sales]
+    from app.core.cache import backend_cache
+    cache_key = f"sales:{store.id}:{limit}"
+    cached = backend_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    sales = _sales_eager_query(db, store.id).order_by(Sale.id.desc()).limit(limit).all()
+    results = [serialize_sale(s) for s in sales]
+    backend_cache.set(cache_key, results, ttl=30.0, store_id=store.id)
+    return results
 
 
 @router.get("/{sale_id}", response_model=SaleResponse)
@@ -89,17 +113,17 @@ def get_sale(
     store: Store = Depends(get_current_store),
     db: Session = Depends(get_db)
 ):
-    sale = db.query(Sale).filter(Sale.store_id == store.id, Sale.id == sale_id).first()
+    sale = _sales_eager_query(db, store.id).filter(Sale.id == sale_id).first()
     if not sale:
         raise HTTPException(status_code=404, detail="Sale transaction not found.")
-    return serialize_sale(sale, db)
+    return serialize_sale(sale)
 
 
 @router.post("/returns", response_model=SaleReturnResponse, status_code=status.HTTP_201_CREATED)
 def process_return(
     return_in: SaleReturnRequest,
     store: Store = Depends(get_current_store),
-    current_user: User = Depends(require_manager_or_admin),
+    current_user: User = Depends(require_manager),
     db: Session = Depends(get_db)
 ):
     ret = SalesService.process_return(db, store, return_in, user_id=current_user.id)

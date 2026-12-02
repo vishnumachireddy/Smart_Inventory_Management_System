@@ -81,4 +81,7 @@ class ProductResponse(ProductBase):
     quantity_damaged: int = 0
     quantity_available: int = 0
     inventory_value: float = 0.0
+    preferred_supplier_name: Optional[str] = None
+    suppliers_count: int = 0
+    additional_suppliers_count: int = 0
     created_at: datetime

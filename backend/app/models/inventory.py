@@ -81,3 +81,4 @@ class StockMovement(Base, TimestampMixin):
 
     product: Mapped["Product"] = relationship("Product")
     batch: Mapped[Optional["StockBatch"]] = relationship("StockBatch")
+    performer: Mapped[Optional["app.models.auth.User"]] = relationship("app.models.auth.User", foreign_keys=[performed_by_user_id])

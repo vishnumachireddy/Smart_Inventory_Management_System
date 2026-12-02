@@ -51,3 +51,6 @@ class Product(Base, TimestampMixin):
     category: Mapped["Category"] = relationship("Category", back_populates="products")
     inventory: Mapped[Optional["Inventory"]] = relationship("Inventory", back_populates="product", uselist=False, cascade="all, delete-orphan")
     batches: Mapped[List["StockBatch"]] = relationship("StockBatch", back_populates="product", cascade="all, delete-orphan")
+    supplier_products: Mapped[List["app.models.supplier.SupplierProduct"]] = relationship(
+        "app.models.supplier.SupplierProduct", back_populates="product", cascade="all, delete-orphan"
+    )

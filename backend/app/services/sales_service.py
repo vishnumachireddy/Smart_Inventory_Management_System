@@ -1,6 +1,7 @@
 from typing import List, Optional
 from datetime import date, datetime
 from fastapi import HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.models.sales import Sale, SaleItem, SaleBatchAllocation, SaleReturn, PaymentMethod, PaymentStatus
 from app.models.catalog import Product
@@ -24,10 +25,39 @@ class SalesService:
         if not checkout_in.items:
             raise HTTPException(status_code=400, detail="Cart is empty.")
 
+        from collections import defaultdict
+        import time as _t
         today = date.today()
-        # Generate unique Invoice Number
-        sales_count = db.query(Sale).filter(Sale.store_id == store.id).count()
-        invoice_number = f"INV-{today.strftime('%Y%m%d')}-{(sales_count + 1):04d}"
+        # Generate unique Invoice Number without extra network round-trip query
+        invoice_number = f"INV-{today.strftime('%Y%m%d')}-{int(_t.time() * 1000) % 1000000:06d}"
+
+        # Batch-prefetch products, inventories, and batches upfront in 3 queries (no N+1 in loop)
+        prod_ids = list({item.product_id for item in checkout_in.items})
+        products = db.query(Product).filter(Product.store_id == store.id, Product.id.in_(prod_ids)).all()
+        prod_map = {p.id: p for p in products}
+
+        inventories = db.query(Inventory).filter(
+            Inventory.store_id == store.id,
+            Inventory.product_id.in_(prod_ids)
+        ).all()
+        inv_map = {i.product_id: i for i in inventories}
+
+        all_batches = (
+            db.query(StockBatch)
+            .filter(
+                StockBatch.store_id == store.id,
+                StockBatch.product_id.in_(prod_ids),
+                StockBatch.current_quantity > 0,
+                StockBatch.expiry_date >= today,
+                StockBatch.status == BatchStatus.ACTIVE
+            )
+            .order_by(StockBatch.expiry_date.asc())
+            .with_for_update()
+            .all()
+        )
+        batch_map = defaultdict(list)
+        for b in all_batches:
+            batch_map[b.product_id].append(b)
 
         subtotal = 0.0
         tax_amount = 0.0
@@ -50,23 +80,13 @@ class SalesService:
             notes=checkout_in.notes
         )
         db.add(sale)
-        db.flush()
 
         for item in checkout_in.items:
-            product = (
-                db.query(Product)
-                .filter(Product.store_id == store.id, Product.id == item.product_id)
-                .first()
-            )
+            product = prod_map.get(item.product_id)
             if not product:
                 raise HTTPException(status_code=404, detail=f"Product ID {item.product_id} not found.")
 
-            inv = (
-                db.query(Inventory)
-                .filter(Inventory.store_id == store.id, Inventory.product_id == product.id)
-                .with_for_update()
-                .first()
-            )
+            inv = inv_map.get(product.id)
             if not inv or inv.quantity_available < item.quantity:
                 avail = inv.quantity_available if inv else 0
                 raise HTTPException(
@@ -74,21 +94,7 @@ class SalesService:
                     detail=f"Insufficient stock for '{product.name}'. Requested: {item.quantity}, Available: {avail}."
                 )
 
-            # Allocate using FEFO: active batches with non-expired dates sorted by earliest expiry date
-            available_batches = (
-                db.query(StockBatch)
-                .filter(
-                    StockBatch.store_id == store.id,
-                    StockBatch.product_id == product.id,
-                    StockBatch.current_quantity > 0,
-                    StockBatch.expiry_date >= today,
-                    StockBatch.status == BatchStatus.ACTIVE
-                )
-                .order_by(StockBatch.expiry_date.asc())
-                .with_for_update()
-                .all()
-            )
-
+            available_batches = batch_map.get(product.id, [])
             total_batch_stock = sum(b.current_quantity for b in available_batches)
             if total_batch_stock < item.quantity:
                 raise HTTPException(
@@ -96,7 +102,6 @@ class SalesService:
                     detail=f"Product '{product.name}' has unexpired valid batch stock of only {total_batch_stock}, which is less than requested quantity {item.quantity}."
                 )
 
-            # Unit prices & taxes
             unit_price = item.unit_price if item.unit_price is not None else float(product.selling_price)
             line_subtotal = item.quantity * unit_price
             line_tax = line_subtotal * (float(product.tax_percentage) / 100.0)
@@ -104,7 +109,7 @@ class SalesService:
             line_total = line_subtotal + line_tax - line_discount
 
             sale_item = SaleItem(
-                sale_id=sale.id,
+                sale=sale,
                 product_id=product.id,
                 quantity=item.quantity,
                 unit_price=unit_price,
@@ -113,10 +118,9 @@ class SalesService:
                 total_price=line_total,
                 cost_price=0.0
             )
+            sale_item.product = product
             db.add(sale_item)
-            db.flush()
 
-            # Execute FEFO deduction
             remaining_to_allocate = item.quantity
             item_cost_sum = 0.0
 
@@ -132,13 +136,13 @@ class SalesService:
                 batch_cost = float(batch.purchase_cost)
                 item_cost_sum += allocation_qty * batch_cost
 
-                # Record allocation
                 alloc = SaleBatchAllocation(
-                    sale_item_id=sale_item.id,
+                    sale_item=sale_item,
                     batch_id=batch.id,
                     quantity=allocation_qty,
                     unit_cost=batch_cost
                 )
+                alloc.batch = batch
                 db.add(alloc)
 
                 remaining_to_allocate -= allocation_qty
@@ -178,7 +182,7 @@ class SalesService:
         sale.total_cost_amount = total_cost_amount
 
         db.commit()
-        db.refresh(sale)
+        return sale
         return sale
 
     @staticmethod

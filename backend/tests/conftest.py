@@ -5,7 +5,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ["SQLALCHEMY_NO_CYTHON"] = "1"
+os.environ["TESTING"] = "1"
 os.environ["DATABASE_URL"] = "sqlite:///./test_stocksense.db"
+os.environ["SMTP_HOST"] = ""
+os.environ["SMTP_FROM_EMAIL"] = ""
+os.environ["SMTP_USER"] = ""
+os.environ["SMTP_PASSWORD"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,6 +39,21 @@ def setup_test_db():
             os.remove("./test_stocksense.db")
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def reset_in_memory_caches():
+    from app.core.permissions import invalidate_auth_cache
+    from app.routers.auth import invalidate_user_enrich_cache
+    from app.core.cache import backend_cache
+
+    invalidate_auth_cache()
+    invalidate_user_enrich_cache()
+    backend_cache.clear()
+    yield
+    invalidate_auth_cache()
+    invalidate_user_enrich_cache()
+    backend_cache.clear()
 
 
 @pytest.fixture
@@ -79,23 +99,23 @@ def test_store(db):
 
 @pytest.fixture
 def test_admin_user(db, test_store):
-    user = db.query(User).filter(User.email == "testadmin@stocksense.com").first()
+    user = db.query(User).filter(User.email == "testmanager@stocksense.com").first()
     if not user:
         user = User(
-            email="testadmin@stocksense.com",
-            username="testadmin",
+            email="testmanager@stocksense.com",
+            username="testmanager",
             hashed_password=get_password_hash("password123"),
-            full_name="Test Admin",
-            role=UserRole.ADMIN,
+            full_name="Test Manager",
+            role=UserRole.MANAGER,
             is_active=True,
-            is_superuser=True
+            is_superuser=False,
         )
         db.add(user)
         db.flush()
         membership = StoreMembership(
             user_id=user.id,
             store_id=test_store.id,
-            role=UserRole.ADMIN,
+            role=UserRole.MANAGER,
             is_default=True
         )
         db.add(membership)
@@ -108,9 +128,14 @@ def test_admin_user(db, test_store):
 def admin_headers(test_admin_user, test_store):
     token = create_access_token(
         subject=test_admin_user.id,
-        claims={"role": "admin", "email": test_admin_user.email}
+        claims={"role": "manager", "email": test_admin_user.email}
     )
     return {
         "Authorization": f"Bearer {token}",
         "X-Store-Id": str(test_store.id)
     }
+
+
+@pytest.fixture
+def manager_headers(admin_headers):
+    return admin_headers

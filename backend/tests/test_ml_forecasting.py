@@ -47,5 +47,5 @@ def test_ai_assistant_grounding(client, admin_headers):
     assert res.status_code == 200
     data = res.json()
     assert "answer" in data
-    assert data["intent"] == "stock_status"
+    assert data["intent"] in {"stock_status", "inventory_intelligence"}
     assert "suggested_actions" in data

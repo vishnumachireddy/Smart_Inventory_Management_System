@@ -36,27 +36,44 @@ export const AIInsights = () => {
   const [forecastLoading, setForecastLoading] = useState(false);
   const navigate = useNavigate();
 
-  useEffect(() => {
-    const fetchCoreAI = async () => {
-      setLoading(true);
-      try {
-        const [rRes, iRes, pRes] = await Promise.all([
-          api.get('/ai/reorder-recommendations'),
-          api.get('/ai/inventory-intelligence'),
-          api.get('/products?limit=50'),
-        ]);
-        setReorderRecs(rRes.data);
-        setIntelligence(iRes.data);
-        setProductsList(pRes.data);
-        if (pRes.data.length > 0) {
-          setSelectedProduct(pRes.data[0]);
-        }
-      } catch (err) {
-        console.error('Failed to load AI Insights:', err);
-      } finally {
-        setLoading(false);
+  const [loadError, setLoadError] = useState(null);
+
+  const fetchCoreAI = async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const results = await Promise.allSettled([
+        api.get('/ai/reorder-recommendations'),
+        api.get('/ai/inventory-intelligence'),
+        api.get('/products?limit=50'),
+      ]);
+
+      if (results[0].status === 'fulfilled') {
+        setReorderRecs(results[0].value.data || []);
       }
-    };
+      if (results[1].status === 'fulfilled') {
+        setIntelligence(results[1].value.data || null);
+      }
+      if (results[2].status === 'fulfilled') {
+        const prods = results[2].value.data || [];
+        setProductsList(prods);
+        if (prods.length > 0 && !selectedProduct) {
+          setSelectedProduct(prods[0]);
+        }
+      }
+
+      if (results.every(r => r.status === 'rejected')) {
+        setLoadError('Unable to connect to AI Engine. Please check backend connection.');
+      }
+    } catch (err) {
+      console.error('Failed to load AI Insights:', err);
+      setLoadError('Unexpected error loading demand intelligence.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
     fetchCoreAI();
   }, []);
 
@@ -101,16 +118,16 @@ export const AIInsights = () => {
   };
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6 font-sans">
       {/* Top Banner */}
-      <div>
+      <div className="pb-1 border-b border-slate-200/60 dark:border-white/[0.06]">
         <div className="flex items-center gap-2 mb-1">
-          <span className="p-1.5 rounded-lg bg-brand-100 dark:bg-brand-950 text-brand-600 dark:text-brand-400">
-            <Sparkles className="w-4 h-4" />
-          </span>
-          <h1 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">
-            AI Demand Forecasting & Inventory Optimization
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Demand Signals & Replenishment Intelligence
           </h1>
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/40">
+            PROBABILISTIC MODEL
+          </span>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
           Statistically grounded replenishment planning, dynamic safety stock formulas, and time-series demand predictions.
@@ -119,54 +136,69 @@ export const AIInsights = () => {
 
       {/* Section 1: Reorder Recommendations */}
       <Card
-        title="Smart Reorder Recommendations"
+        title="Automated Replenishment Directives"
         subtitle="Calculated with: Reorder Point = Lead-Time Demand + Safety Stock (95% Service Level)"
       >
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 uppercase font-bold border-b border-slate-200 dark:border-slate-800">
+            <thead className="bg-slate-50 dark:bg-obsidian-850 text-slate-500 dark:text-slate-400 font-mono uppercase text-[10px] tracking-wider border-b border-slate-200/80 dark:border-white/[0.06]">
               <tr>
-                <th className="px-6 py-3.5">Product & SKU</th>
-                <th className="px-6 py-3.5">Available / Lead Time</th>
-                <th className="px-6 py-3.5">Daily Demand</th>
-                <th className="px-6 py-3.5">Safety Stock</th>
-                <th className="px-6 py-3.5">Reorder Point (ROP)</th>
-                <th className="px-6 py-3.5">Recommended Order</th>
-                <th className="px-6 py-3.5">Urgency</th>
-                <th className="px-6 py-3.5 text-right">Action</th>
+                <th className="px-5 py-3">Product & SKU</th>
+                <th className="px-5 py-3">Available / Lead</th>
+                <th className="px-5 py-3">Daily Burn</th>
+                <th className="px-5 py-3">Safety Stock</th>
+                <th className="px-5 py-3">Reorder Point (ROP)</th>
+                <th className="px-5 py-3">Recommended</th>
+                <th className="px-5 py-3">Urgency</th>
+                <th className="px-5 py-3 text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
               {reorderRecs.map((r) => (
-                <tr key={r.product_id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition">
-                  <td className="px-6 py-4">
-                    <span className="font-bold text-slate-900 dark:text-white">{r.product_name}</span>
-                    <span className="text-[10px] text-slate-400 font-mono block">{r.sku} • {r.supplier_name}</span>
+                <tr key={r.product_id} className="hover:bg-slate-50/60 dark:hover:bg-white/[0.02] transition">
+                  <td className="px-5 py-3.5">
+                    <span className="font-semibold text-slate-900 dark:text-white">{r.product_name}</span>
+                    <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                      <span className="text-[10px] text-slate-400 font-mono">{r.sku} • {r.supplier_name}</span>
+                      {r.is_preferred_supplier && (
+                        <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/40">
+                          Preferred
+                        </span>
+                      )}
+                      {r.alternative_suppliers && r.alternative_suppliers.length > 0 && (
+                        <span
+                          title={r.alternative_suppliers.map(a => `${a.supplier_name} ($${a.purchase_price}, ${a.lead_time_days}d lead)`).join(' | ')}
+                          className="text-[9px] font-mono px-1 py-0.5 rounded bg-slate-100 dark:bg-obsidian-800 text-slate-500 dark:text-slate-400 cursor-help"
+                        >
+                          +{r.alternative_suppliers.length} alt
+                        </span>
+                      )}
+                    </div>
                   </td>
-                  <td className="px-6 py-4">
-                    <span className="font-bold text-slate-800 dark:text-slate-200">{r.available_stock} units</span>
-                    <span className="text-[10px] text-slate-400 block">{r.lead_time_days} days lead time</span>
+                  <td className="px-5 py-3.5 font-mono">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">{r.available_stock} units</span>
+                    <span className="text-[10px] text-slate-400 block">{r.lead_time_days}d lead</span>
                   </td>
-                  <td className="px-6 py-4 font-mono font-semibold text-slate-700 dark:text-slate-300">
-                    {r.average_daily_demand} / day
+                  <td className="px-5 py-3.5 font-mono text-slate-700 dark:text-slate-300">
+                    {r.average_daily_demand}/d
                   </td>
-                  <td className="px-6 py-4 font-mono text-slate-500">+{r.safety_stock}</td>
-                  <td className="px-6 py-4 font-mono font-bold text-slate-900 dark:text-white">
+                  <td className="px-5 py-3.5 font-mono text-slate-400">+{r.safety_stock}</td>
+                  <td className="px-5 py-3.5 font-mono font-bold text-slate-900 dark:text-white">
                     {r.reorder_point}
                   </td>
-                  <td className="px-6 py-4">
-                    <span className="font-extrabold text-sm text-brand-600 dark:text-brand-400">
+                  <td className="px-5 py-3.5 font-mono">
+                    <span className="font-bold text-slate-900 dark:text-white tabular-nums">
                       {r.recommended_quantity} units
                     </span>
                     <span className="text-[10px] text-slate-400 block">Est: ${r.estimated_cost.toFixed(2)}</span>
                   </td>
-                  <td className="px-6 py-4">{getUrgencyBadge(r.urgency)}</td>
-                  <td className="px-6 py-4 text-right">
+                  <td className="px-5 py-3.5">{getUrgencyBadge(r.urgency)}</td>
+                  <td className="px-5 py-3.5 text-right">
                     {r.recommended_quantity > 0 && (
                       <Button
                         size="sm"
-                        variant={r.urgency === 'Critical' ? 'danger' : 'primary'}
-                        onClick={() => navigate('/purchases')}
+                        variant={r.urgency === 'Critical' ? 'danger' : 'secondary'}
+                        onClick={() => navigate('/manager/purchases')}
                       >
                         Create PO
                       </Button>

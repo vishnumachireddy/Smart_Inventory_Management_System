@@ -1,10 +1,10 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from app.database.connection import get_db
-from app.core.permissions import get_current_user, get_current_store, require_manager_or_admin
+from app.core.permissions import get_current_user, get_current_store, require_manager
 from app.models.auth import User, Store
-from app.models.purchase import PurchaseOrder
+from app.models.purchase import PurchaseOrder, PurchaseOrderItem
 from app.schemas.purchase import (
     PurchaseOrderCreate,
     PurchaseOrderResponse,
@@ -16,8 +16,8 @@ from app.services.purchase_service import PurchaseService
 router = APIRouter(prefix="/purchases", tags=["Purchase Management"])
 
 
-def serialize_po(po: PurchaseOrder, db: Session) -> dict:
-    creator = db.query(User).filter(User.id == po.created_by_user_id).first() if po.created_by_user_id else None
+def serialize_po(po: PurchaseOrder, db: Optional[Session] = None) -> dict:
+    creator_name = po.created_by.full_name if getattr(po, "created_by", None) else "System"
     return {
         "id": po.id,
         "store_id": po.store_id,
@@ -30,7 +30,7 @@ def serialize_po(po: PurchaseOrder, db: Session) -> dict:
         "total_amount": float(po.total_amount),
         "expected_delivery_date": po.expected_delivery_date,
         "notes": po.notes,
-        "created_by_name": creator.full_name if creator else "System",
+        "created_by_name": creator_name,
         "items": [
             {
                 "id": i.id,
@@ -50,47 +50,76 @@ def serialize_po(po: PurchaseOrder, db: Session) -> dict:
     }
 
 
+def _po_eager_query(db: Session, store_id: int):
+    return (
+        db.query(PurchaseOrder)
+        .filter(PurchaseOrder.store_id == store_id)
+        .options(
+            joinedload(PurchaseOrder.supplier),
+            joinedload(PurchaseOrder.created_by),
+            selectinload(PurchaseOrder.items).joinedload(PurchaseOrderItem.product)
+        )
+    )
+
+
 @router.get("/orders", response_model=List[PurchaseOrderResponse])
 def list_purchase_orders(
     store: Store = Depends(get_current_store),
+    current_user: User = Depends(require_manager),
     db: Session = Depends(get_db)
 ):
-    orders = db.query(PurchaseOrder).filter(PurchaseOrder.store_id == store.id).order_by(PurchaseOrder.id.desc()).all()
-    return [serialize_po(o, db) for o in orders]
+    from app.core.cache import backend_cache
+    cache_key = f"po_orders:{store.id}"
+    cached = backend_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    orders = _po_eager_query(db, store.id).order_by(PurchaseOrder.id.desc()).all()
+    results = [serialize_po(o) for o in orders]
+    backend_cache.set(cache_key, results, ttl=30.0, store_id=store.id)
+    return results
 
 
 @router.post("/orders", response_model=PurchaseOrderResponse, status_code=status.HTTP_201_CREATED)
 def create_purchase_order(
     po_in: PurchaseOrderCreate,
     store: Store = Depends(get_current_store),
-    current_user: User = Depends(require_manager_or_admin),
+    current_user: User = Depends(require_manager),
     db: Session = Depends(get_db)
 ):
+    from app.core.cache import backend_cache
     po = PurchaseService.create_purchase_order(db, store, po_in, user_id=current_user.id)
-    return serialize_po(po, db)
+    po.created_by = current_user
+    backend_cache.delete(f"po_orders:{store.id}")
+    backend_cache.delete(f"suppliers:{store.id}")
+    resp = serialize_po(po)
+    resp["created_by_name"] = current_user.full_name
+    return resp
 
 
 @router.get("/orders/{po_id}", response_model=PurchaseOrderResponse)
 def get_purchase_order(
     po_id: int,
     store: Store = Depends(get_current_store),
+    current_user: User = Depends(require_manager),
     db: Session = Depends(get_db)
 ):
-    po = db.query(PurchaseOrder).filter(PurchaseOrder.store_id == store.id, PurchaseOrder.id == po_id).first()
+    po = _po_eager_query(db, store.id).filter(PurchaseOrder.id == po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase order not found.")
-    return serialize_po(po, db)
+    return serialize_po(po)
 
 
 @router.post("/receive", response_model=GoodsReceiptResponse, status_code=status.HTTP_201_CREATED)
 def receive_goods(
     gr_in: GoodsReceiptCreate,
     store: Store = Depends(get_current_store),
-    current_user: User = Depends(require_manager_or_admin),
+    current_user: User = Depends(require_manager),
     db: Session = Depends(get_db)
 ):
+    from app.core.cache import backend_cache
     receipt = PurchaseService.receive_goods(db, store, gr_in, user_id=current_user.id)
-    receiver = db.query(User).filter(User.id == receipt.received_by_user_id).first() if receipt.received_by_user_id else None
+    backend_cache.invalidate_store(store.id)
     return {
         "id": receipt.id,
         "store_id": receipt.store_id,
@@ -98,6 +127,6 @@ def receive_goods(
         "receipt_number": receipt.receipt_number,
         "received_date": receipt.received_date,
         "notes": receipt.notes,
-        "received_by_name": receiver.full_name if receiver else "Staff",
+        "received_by_name": current_user.full_name or "Staff",
         "created_at": receipt.created_at
     }
