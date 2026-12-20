@@ -2,6 +2,8 @@
 
 > **Smarter Stock. Less Waste. Better Decisions.**
 
+- **Live Frontend:** https://stocksense-three.vercel.app *(configure `VITE_API_BASE_URL` to connect a deployed FastAPI backend)*
+
 StockSense is a production-oriented, AI-powered Smart Inventory Management and Retail Operations platform engineered from scratch. It unifies high-performance inventory tracking, FEFO (First Expiry, First Out) batch allocation, procurement workflows, retail POS checkout, automated stock alerts, statistical time-series demand forecasting, inventory optimization, and a database-grounded AI copilot.
 
 ---
@@ -164,14 +166,13 @@ $env:PYTHONPATH="."
 .\.venv\Scripts\pytest -v
 ```
 
-All 8 test suites verify:
-- API Health & Status
-- Registration, JWT Authentication & Role Permissions
-- Product & Category CRUD with Unique SKU Enforcements
-- Strict FEFO Batch Allocations & Negative Stock Rejection
-- Pure NumPy Ridge ML Model Training & Matrix Solvers
-- Forecast Metrics Computation (MAE, RMSE, WAPE)
-- Grounded AI Assistant Query Execution
+All 12 test modules (`backend/tests/test_*.py`) verify:
+- API Health & Deployment Config (`test_deploy_config.py`)
+- Registration, Portal Auth, JWT Authentication & 3-Role RBAC (`test_auth.py`, `test_portal_auth.py`, `test_three_role_rbac.py`)
+- Store Onboarding, Staff Registration Lifecycle & Vacancy Recruitment (`test_store_onboarding.py`, `test_staff_registration_and_lifecycle.py`, `test_vacancy_recruitment.py`)
+- Supplier Management, Calendar & Strict FEFO Batch Allocations (`test_supplier_management.py`, `test_calendar.py`, `test_inventory_fefo.py`)
+- Pure NumPy Ridge ML Forecasting & Metrics Computation (`test_ml_forecasting.py`)
+- Grounded AI Copilot Query Execution & Prompt-Injection Checks (`test_ai_copilot_advanced.py`)
 
 ---
 
@@ -194,3 +195,11 @@ All 8 test suites verify:
 4. Add Environment Variable:
    - `VITE_API_BASE_URL`: `https://your-render-backend-url.onrender.com/api/v1`.
 5. Deploy. `vercel.json` handles all client-side routing rewrites automatically.
+
+---
+
+## Architecture & License
+
+- See [`ARCHITECTURE.md`](ARCHITECTURE.md) for system architecture details.
+- **Note:** Default branch is currently `master`. Demo accounts listed above are for local/seeded testing only; change all credentials and set a strong `SECRET_KEY` before production use.
+- **License:** MIT License — see [`LICENSE`](LICENSE).
